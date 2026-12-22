@@ -1,0 +1,1 @@
+- Fixed streamed tool-call arguments collapsing to an empty preview when a delta ends right after a number's minus sign or inside the second escape of a surrogate pair; the recovered prefix is kept instead.

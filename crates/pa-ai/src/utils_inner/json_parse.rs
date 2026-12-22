@@ -221,7 +221,14 @@ impl PartialParser {
             }
         }
         if candidate.is_empty() {
-            return Err(ParseError::Invalid);
+            // No usable digits yet: truncation when the buffer ends after the fragment,
+            // invalid input when anything else follows it.
+            let cut_at_end = self.chars[self.pos..].iter().all(char::is_ascii_whitespace);
+            return Err(if cut_at_end {
+                ParseError::Truncated
+            } else {
+                ParseError::Invalid
+            });
         }
         let number = serde_json::from_str::<f64>(candidate).map_err(|_| ParseError::Invalid)?;
         // When the number was truncated mid-literal ("12.", "1e"), consume the whole fragment so
@@ -281,7 +288,6 @@ impl PartialParser {
                                     && self.chars[self.pos] == '\\'
                                     && self.chars.get(self.pos + 1) == Some(&'u');
                                 if lookahead {
-                                    let save = self.pos;
                                     self.pos += 2;
                                     let mut low = String::new();
                                     let mut complete = true;
@@ -308,7 +314,10 @@ impl PartialParser {
                                             }
                                         }
                                     } else {
-                                        self.pos = save;
+                                        // The second escape ran into the end of the buffer.
+                                        // Truncation ends the string with what is recovered
+                                        // instead of rewinding to the escape that was cut.
+                                        out.push('\u{FFFD}');
                                         return Ok((out, false));
                                     }
                                     // Invalid surrogate pair content.
@@ -586,6 +595,52 @@ mod tests {
         assert_eq!(parse_streaming_json(None), json!({}));
         assert_eq!(parse_streaming_json(Some("  ")), json!({}));
         assert_eq!(parse_streaming_json(Some("garbage {")), json!({}));
+    }
+
+    #[test]
+    fn a_stream_cut_inside_a_low_surrogate_escape_keeps_the_prefix() {
+        // A streaming delta can end anywhere, including between the two escapes of one
+        // surrogate pair (`\ud83d\ude00`). A partial second escape is truncation, not invalid
+        // input, so the recovered prefix must survive instead of collapsing to `{}`.
+        assert_eq!(
+            parse_partial_json(r#"{"s":"\ud83d\ude"#).unwrap(),
+            json!({"s": "\u{FFFD}"})
+        );
+        assert_eq!(
+            parse_partial_json(r#"{"a":1,"s":"\ud83d\u0"#).unwrap(),
+            json!({"a": 1, "s": "\u{FFFD}"})
+        );
+        // The cut can also land before the second escape's `u`.
+        assert_eq!(
+            parse_partial_json(r#"{"a":1,"s":"\ud83d\"#).unwrap(),
+            json!({"a": 1, "s": "\u{FFFD}"})
+        );
+        // A backslash whose escape never arrived belongs to the same family.
+        assert_eq!(
+            parse_partial_json("{\"a\":1,\"s\":\"x\\").unwrap(),
+            json!({"a": 1, "s": "x"})
+        );
+        // A character that cannot start the second escape is invalid, not truncated.
+        assert!(parse_partial_json(r#"{"a":1,"s":"\ud83d\xd"#).is_err());
+    }
+
+    #[test]
+    fn a_stream_cut_inside_a_negative_number_keeps_the_prefix() {
+        // A delta ending right after a number's minus sign truncates the literal; the member is
+        // unusable but the prefix before it is.
+        assert_eq!(
+            parse_partial_json(r#"{"a":1,"n":-"#).unwrap(),
+            json!({"a": 1})
+        );
+        assert_eq!(parse_partial_json("[-").unwrap(), json!([]));
+        assert_eq!(
+            parse_partial_json("{\"a\":1,\"n\":- ").unwrap(),
+            json!({"a": 1})
+        );
+        // A lone sign with no digits is not a number, only a truncated one.
+        assert!(parse_partial_json("-").is_err());
+        // Anything after the sign makes the number itself invalid.
+        assert!(parse_partial_json(r#"{"a":1,"n":-x}"#).is_err());
     }
 
     #[test]
